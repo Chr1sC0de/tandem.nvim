@@ -203,6 +203,8 @@ def main():
                 return json.loads(expr("vim.json.encode(require('tandem').status())"))
 
             def assert_blocked(path):
+                # Editor RPC completion does not guarantee daemon claim delivery.
+                until(lambda: bool(run_cli("status")["leases"].get(path)))
                 result = run_cli("read", path, "--timeout-ms", "100", check=False)
                 assert result["error"]["code"] == "busy", result
 
@@ -324,7 +326,7 @@ def main():
             until(lambda: not run_cli("status")["leases"])
 
             edit("still unsaved")
-            expr("vim.bo.modified = false")
+            lua("vim.bo.modified = false")
             assert_blocked("a.txt")
             reload_file()
 

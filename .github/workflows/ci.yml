@@ -1,5 +1,13 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tandem_ref:
+        description: 'Published live-capable Tandem commit (also runs live integration)'
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -19,25 +27,30 @@ jobs:
           printf '%s  %s\n' bce0f56eda1f1b1db6eee8f4133d7a38813ea07933837dd1777411ca384c6875 "$RUNNER_TEMP/nvim.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
-      - name: Check gateway, lifecycle, recovery and Codex configuration
+      - name: Check gateway, live buffers, lifecycle, recovery and Codex configuration
         run: |
           nvim --headless -u NONE -i NONE -n -l tests/gate_spec.lua
+          nvim --headless -u NONE -i NONE -n -l tests/live_spec.lua
           nvim --headless -u NONE -i NONE -n -l tests/lifecycle_spec.lua
           nvim --headless -u NONE -i NONE -n -l tests/recovery_spec.lua
           nvim --headless -u NONE -i NONE -n -l tests/codex_spec.lua
           nvim --headless -u NONE -i NONE -n -l tests/codex_config_spec.lua
+      # Keep the legacy pin until the companion's live-buffer changes are published.
       - name: Check out matching protocol v2 CLI
         uses: actions/checkout@v4
         with:
           repository: Chr1sC0de/tandem
-          ref: 6fafe49c779cc2ab219ffa55096e4624cb84c9d1
+          ref: ${{ inputs.tandem_ref || '6fafe49c779cc2ab219ffa55096e4624cb84c9d1' }}
           path: .ci/tandem
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build the pinned CLI
+      - name: Build the selected CLI
         working-directory: .ci/tandem
         run: cargo build --locked
       - name: Exercise real Neovim lifecycle and daemon recovery
         run: python3 tests/e2e.py .ci/tandem/target/debug/tandem
       - name: Exercise two real Neovim editors
         run: python3 .ci/tandem/tests/multi_editor.py .ci/tandem/target/debug/tandem .
+      - name: Exercise live snapshots, merging, undo and concurrent agents
+        if: ${{ inputs.tandem_ref != '' }}
+        run: python3 tests/live_e2e.py .ci/tandem/target/debug/tandem

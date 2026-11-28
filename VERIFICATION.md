@@ -120,3 +120,41 @@ Lua status fields, Codex launch protections, and the persisted lease format are
 unchanged. Follow the README's protocol v1 upgrade sequence to switch the daemon,
 plugin and agent sessions together. Publishing and replacement of the companion
 repository's temporary CI patch remain separate release work.
+
+## Optional live buffers — 2026-11-07
+
+Local environment: Linux, Neovim 0.12.0. Built the companion CLI using
+`cargo build --locked --manifest-path ../tandem/Cargo.toml`. The source is the
+local live-buffer working tree based on `6fafe49c779cc2ab219ffa55096e4624cb84c9d1`,
+not a published live-capable commit. Integration fixtures used
+`TANDEM_TEST_TMPDIR=/tmp/opencode` and isolated daemons.
+
+| Check | Result |
+| --- | --- |
+| Gateway / lifecycle / recovery Lua suites | 13 / 24 / 16 passed |
+| Codex launch / configuration Lua suites | 9 / 7 passed |
+| Live-buffer Lua suite | 20 passed |
+| `tests/live_e2e.py` against the local live-capable CLI | 10 passed |
+| `tests/e2e.py` in default legacy mode | Passed |
+| Companion `tests/multi_editor.py` in legacy mode | 5 passed |
+| StyLua checks of changed Lua files | Passed |
+| Python syntax / workflow YAML parse / `git diff --check` | Passed |
+
+Live integration exercised real dirty-buffer reads, conflict atomicity,
+concurrent agents, independent peer drafts, Unicode refinement, insert/delete
+mapping, eviction, reload/unload/reconnect invalidation, formatter changes,
+explicit saves, crash-retained claims, new/empty/no-EOL files and multi-hunk undo.
+The checkout is tested directly; the companion's staged patch is not reapplied.
+
+The legacy harness exposed a pre-existing invalid assignment passed to `luaeval`
+and a claim-delivery polling race; both were corrected. It then reproduced a
+retained claim after reloading a buffer whose modified flag was already clear.
+Scheduling reconciliation after load/enter events fixes that shared lifecycle
+case. The complete legacy harness now passes, including recovery and shutdown.
+
+Live mode is opt-in (`live_buffers = true`) while the companion changes remain
+unpublished. CI retains the published legacy pin, always runs the live Lua suite,
+and accepts a `tandem_ref` workflow-dispatch input for live-capable integration.
+Once the companion changes are published, pin that commit and enable live
+integration on ordinary CI runs. No remote CI or credentialed Codex smoke result
+is claimed for this change. The user's running project daemon was not replaced.

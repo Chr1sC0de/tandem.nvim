@@ -1,22 +1,25 @@
 # tandem.nvim
 
-Automatically hold participating AI edits while you have unsaved changes, then
-resume after a successful save. Thin Neovim client for the Rust **Tandem** daemon.
+Thin Neovim client for the Rust **Tandem** daemon. By default, participating AI
+edits wait for your save. Opt into live buffers to merge agent edits with unsaved
+human changes directly in Neovim, leaving the result unsaved.
 
 The companion Rust daemon and CLI live in [tandem](https://github.com/Chr1sC0de/tandem).
 
 ## Status
 
 The plugin implements editor protocol v2 for multiple Neovim processes per
-project. CI builds the matching CLI and exercises single-editor and two-editor
-integration. See [VERIFICATION.md](VERIFICATION.md) for recorded results and
-checks that the local sandbox could not run.
+project, including the optional `live_buffers` capability. See
+[VERIFICATION.md](VERIFICATION.md) for recorded checks.
 
 Requires Neovim 0.10+, Linux/macOS, and the `tandem` executable on PATH.
-Requires the matching protocol v2 Tandem CLI, pinned in CI to commit
-`6fafe49c779cc2ab219ffa55096e4624cb84c9d1`. Older protocol v1 daemons
-are unsupported. The CLI package still reports `0.2.0`; that version number
-alone does not establish compatibility.
+The legacy protocol v2 CLI is pinned in CI to commit
+`6fafe49c779cc2ab219ffa55096e4624cb84c9d1`. Live mode requires a newer daemon
+that acknowledges `live_buffers:true`; the legacy pin does not support it.
+The companion's live-buffer changes are currently unpublished, so live mode
+is opt-in and the CI pin remains on the published legacy revision. Protocol v1
+is unsupported. The CLI package version `0.2.0` alone does not establish compatibility.
+
 Supports multiple Neovim processes per project and multiple participating agents,
 and ordinary UTF-8 text files up to 1 MiB with Unix newlines. Start a new Neovim
 process for another project; changing cwd does not switch the daemon root.
@@ -61,8 +64,13 @@ require("tandem").setup({
   -- root = "/absolute/project", -- default: git root or cwd at setup
   -- state_home = "/short/private/state", -- override for CLI and plugin together
   reconnect_ms = 1000,
+  live_buffers = false, -- set true with a live-capable daemon
 })
 ```
+
+With lazy.nvim, enable live mode using `opts = { live_buffers = true }`.
+Restart Neovim after changing modes. Live mode rejects a daemon without the
+capability acknowledgement and rejects legacy auto-saving `apply` requests.
 
 An optional lualine component:
 
@@ -125,8 +133,10 @@ model and instruction settings. Existing agents must be restarted to use it.
 
 Register the CLI's MCP command, `tandem --root /absolute/project mcp`, with each
 agent. Route reads and writes through `tandem_read_file` and `tandem_write_file`.
-The write tool waits while your buffer is dirty; after save, an old revision
-requires the agent to reread and regenerate its edit.
+Always read first, including new files, and treat revisions as opaque tokens.
+On `stale_revision`, reread and regenerate; on `outcome_unknown`, inspect current
+content before retrying. On `busy`, inspect status for pending operations or
+blocking claims.
 
 **This does not automatically intercept native agent tools or shell writes.**
 The agent needs an adapter/configuration that uses Tandem's gateway. Native
@@ -135,23 +145,54 @@ Stock Codex jobs in the current dotfiles still bypass the gate until adapted.
 
 Herdr can continue running Neovim and agent terminals. The plugin reports its
 Herdr environment identity; it does not freeze pane processes or stop a write
-midway through. Only participating file operations wait.
+midway through. Only participating file operations use the gateway.
 
-## Behavior and recovery
+## Live-buffer behavior
+
+With `live_buffers = true`:
+
+- Reads return current buffer text, including unsaved human changes. Files are
+  loaded into hidden buffers if needed; new files also receive snapshot tokens.
+- Writes merge snapshot-to-proposal changes with snapshot-to-current changes.
+  Non-overlapping line edits merge automatically; identical edits are deduplicated.
+  Overlapping line edits are refined at Unicode codepoint granularity when all
+  three texts total at most 64 KiB. Conflicts return `stale_revision` atomically,
+  without inserting conflict markers or applying only part of the proposal.
+- Agent edits affect changed line ranges in one text undo step, with best-effort
+  cursor/view preservation. No save hooks run. Results contain the actual buffer
+  content, a fresh revision and `saved:false`. Unchanged proposals do not dirty
+  clean buffers or add an undo step.
+- **Agent edits remain unsaved. Save in Neovim before running disk-based builds,
+  tests or other tools.** New files remain off disk until saved. Normal human
+  saves run ordinary formatters and hooks.
+- Snapshots are bounded to 64 entries and 16 MiB per editor. Eviction, reload,
+  unload, buffer replacement or connection loss requires rereading. A save alone
+  does not invalidate the snapshot; formatter changes participate in the merge.
+- Connected live drafts do not block operations. Claims retained by disconnected
+  editors, legacy editors, or editors no longer reporting the buffer loaded still
+  block until released or recovered.
+
+## Legacy save-gated behavior
+
+With `live_buffers = false` (the default):
 
 - Dirty files pause participating reads/writes; other files stay available.
-- Every agent write is checked in the Neovim event loop. This also protects typing
-  that happens before the daemon receives the dirty notification.
-- Agent changes are applied to the buffer and saved with normal synchronous
-  save hooks. Whole-buffer replacement is used initially, so precise cursor and
-  extmark preservation needs further work. Normal undo remains available.
-- Failed saves retain modified buffers and leases. Asynchronous formatter edits
-  can create new unsaved work, which remains protected until another save.
+- Reads return disk snapshots. Agent changes are applied to the buffer and saved
+  with normal synchronous save hooks. Whole-buffer replacement is used; normal
+  undo remains available.
 - A buffer differing from disk is never silently overwritten, even if its
   modified flag is false. Reload or reconcile it before retrying.
+- After a human save, an old disk revision requires the agent to reread and
+  regenerate its edit. A new file read returns the legacy `missing` revision.
+
+## Shared lifecycle and recovery
+
+- Every agent write is checked in the Neovim event loop.
+- Failed saves retain modified buffers and leases. Asynchronous formatter edits
+  can create new unsaved work, which remains tracked until saved or discarded.
 - Save, reload, and undo to saved content release a lease only when the buffer
   is unmodified and its contents match disk. Setting `nomodified` alone cannot
-  bypass protection.
+  release a draft's claim.
 - Actual discards such as `:bd!` release their claims once the text is unloaded.
   Closing a window or tab, hiding a dirty buffer, or renaming it preserves claims
   while the unsaved text remains loaded. Reopening a renamed buffer's old path
@@ -192,81 +233,75 @@ per request. Failures are reported without automatically retrying a release.
 The existing `tandem release --owner OWNER` command remains available for manual
 recovery. Never delete `leases.json`.
 
-The plugin requires editor protocol v2 and a matching Tandem CLI. Persisted dirty
-leases are unchanged.
-Restart Neovim after updating the plugin to load the new lifecycle handlers.
+## Upgrade the daemon and plugin
 
-## Upgrade from protocol v1
-
-Complete validation before switching a live project. Updating the executable
-does not replace an already-running daemon, and `:TandemReconnect` only restarts
-the editor bridge.
+This sequence applies to protocol v1 upgrades and enabling live mode on an older
+v2 daemon. Updating the executable does not replace an already-running daemon,
+and `:TandemReconnect` only restarts the editor bridge.
 
 1. Finish agent operations and save or recover work in every Neovim session for
    the project. Record the project daemon's `pid` from `tandem status`, using
    the configured executable, root and state directory.
 1. Close participating agents and Neovim sessions. Install this plugin and the
-   matching v2 CLI together.
+   matching CLI together. Set `live_buffers = true` to enable live mode.
 1. Check that the recorded PID still belongs to this project's Tandem daemon,
    then stop that process with SIGTERM. Preserve the state directory and
    `leases.json`; no persisted-state migration is required.
 1. Reopen Neovim with the same project root and state directory. The plugin starts
-   the new daemon automatically. Confirm `:TandemStatus` or `tandem status`
-   reports `protocol: 2`, the expected `editors` array, and no fault.
+   the new daemon automatically. Confirm `tandem status` reports `protocol: 2`,
+   the expected `editors` array and no fault. For live mode, the editor entry
+   must report `live_buffers:true` and `:TandemStatus` must show it connected.
 1. Review any retained claims with `:TandemRecover` after recovering or
-   deliberately discarding that work. Start fresh agent sessions.
+   deliberately discarding that work. Start fresh agent sessions to load updated
+   tool descriptions and routing instructions.
 
-Each Neovim process remains attached to one project. The daemon status now
-contains an `editors` array instead of a singular `editor` field.
-`require("tandem").status()` keeps its existing synchronous, current-editor
-fields; setup and Codex launch interfaces are unchanged.
+Each Neovim process remains attached to one project. Protocol v2 status contains
+an `editors` array instead of v1's singular `editor` field.
 
 ## Tests
 
 ```sh
 nvim --headless -u NONE -l tests/gate_spec.lua
+nvim --headless -u NONE -i NONE -l tests/live_spec.lua
 nvim --headless -u NONE -i NONE -l tests/lifecycle_spec.lua
 nvim --headless -u NONE -i NONE -l tests/recovery_spec.lua
 nvim --headless -u NONE -l tests/codex_spec.lua
 nvim --headless -u NONE -l tests/codex_config_spec.lua
-# Or use standalone Lua:
+# Or use standalone Lua for the legacy gate:
 lua tests/gate_spec.lua
-# Or, if only TeX Lua is available:
-texlua tests/gate_spec.lua
 
 # After building the companion Rust CLI, with Neovim on PATH:
 python3 tests/e2e.py ../tandem/target/debug/tandem
 python3 ../tandem/tests/multi_editor.py ../tandem/target/debug/tandem .
+# Requires a live-capable daemon; tests this checkout directly:
+python3 tests/live_e2e.py ../tandem/target/debug/tandem
 ```
 
-The standalone tests cover dirty-buffer races, stale revisions, save failures,
-load autocmd mutations, deadlines, unsupported text and save verification. The
-end-to-end test starts Neovim, verifies automatic daemon startup, and exercises
-a human save while an agent edit waits. It also checks that another file remains
-editable, stale proposals are rejected, fresh edits update the live buffer, undo
-reclaims the file, and new UTF-8, empty, and no-EOL files save correctly.
-Set `TANDEM_TEST_TMPDIR` to an existing, short writable directory when `/tmp`
-is unavailable. The full test requires permission to create Unix sockets.
+The live Lua suite exercises negotiation, legacy-apply rejection, merging,
+conflict atomicity, undo, no-op writes, snapshot eviction and text limits.
+The live integration suite uses two real Neovim processes and checks dirty reads,
+concurrent agents, independent peer drafts, Unicode, new/empty/no-EOL files,
+reload/unload/reconnect invalidation, formatter changes, explicit saves and crash
+retention. It does not apply the companion repository's staged plugin patch.
 
-The lifecycle suite uses real Neovim buffers/autocmds with controlled disk and
-process boundaries. Subprocess cases exercise actual forced quits, immediate
-save/quit, hidden-buffer exit and fatal signals. Recovery tests cover cancellation,
-selected-owner release, ownership changes, stale dialogs and CLI failures.
-The end-to-end harness also covers crashes followed by new editor sessions,
-guided recovery, concurrent clients, and stable ownership across reconnects.
-CI builds the pinned protocol v2 CLI and runs these real-daemon scenarios plus
-the companion's two-editor harness against this checkout. The latter covers
-independent drafts, waiting for all claims, loaded-buffer routing, normal peer
-file-change handling, and crash-retained leases. Use the pinned companion
-revision for local integration runs too.
+The legacy suites cover dirty-buffer races, stale revisions, save failures,
+lifecycle and recovery, including actual exit subprocesses and real-daemon
+integration. The companion two-editor harness checks legacy multi-editor routing.
+Set `TANDEM_TEST_TMPDIR` to an existing, short writable directory when `/tmp`
+is unavailable. Integration requires permission to create Unix sockets.
+
+CI always runs all Lua suites and legacy integration against the published pin.
+Until a live-capable companion revision is published and pinned, use the CI
+workflow's `tandem_ref` dispatch input to select that commit and additionally run
+live integration. The default legacy pin cannot run live integration.
 
 The Codex launch tests cover editing/analysis guidance, preservation of existing
 instructions, TOML escaping, and configuration lookup failures. Configuration
 transport tests exercise initialization, fragmented JSON, errors, and timeouts
 without model credentials. These checks run in CI.
 
-To verify actual model tool selection, explicitly run the credentialed smoke
-test from this checkout after `codex login`:
+To verify actual model tool selection in legacy mode, explicitly run the
+credentialed smoke test from this checkout after `codex login`:
 
 ```sh
 TANDEM_CODEX_SMOKE=1 TANDEM_CLI=/absolute/path/to/tandem \
@@ -291,13 +326,17 @@ interfaces used by the instruction lookup.
 
 ## Multiple editors
 
-Editors keep independent buffers. Tandem waits for every reported dirty lease before
-agent operations; each save or discard releases only that editor's claim. Human
-editing and saves use normal Neovim behavior, including conflicts and autoread.
-Peer save notifications request normal file-change checks without replacing drafts.
-Agent writes prefer the oldest connected editor with the file loaded, falling back
-to the oldest connection. Focus does not affect routing.
+Editors keep independent buffers. Human editing and saves use normal Neovim
+behavior, including conflicts and autoread. Peer save notifications request
+normal file-change checks without replacing drafts. Live merges do not save or
+broadcast a disk change to peers.
 
-Typing in another process can race an already dispatched agent write before its
-claim arrives. The other buffer is preserved; Neovim handles the disk change.
-There are no ownership handoffs, typing locks, or extra checks on human saves.
+The updated daemon routes reads to an editor claiming the path, then one with it
+loaded, then the oldest connection. Ties use connection order, never focus.
+Live revisions pin subsequent writes to that editor connection; an old snapshot
+cannot be rerouted into another draft. Other live editors retain independent
+unsaved work. Legacy and disconnected claims still block operations; in legacy
+mode, every reported dirty claim must clear before operations resume.
+
+Each save or discard releases only that editor's claim. There are no ownership
+handoffs, typing locks, or extra checks on human saves.

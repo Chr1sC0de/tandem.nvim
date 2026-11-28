@@ -466,9 +466,12 @@ end
 local connect
 local function handle(event)
 	if event.event == "ready" then
+		state.ready = false
 		if event.protocol ~= 2 then
-			state.ready = false
 			error(protocol_error)
+		end
+		if state.options.live_buffers and event.live_buffers ~= true then
+			error("live buffers require an upgraded Tandem daemon; restart the project daemon")
 		end
 		state.ready, state.error = true, nil
 		state.recovery.ready()
@@ -498,8 +501,20 @@ local function handle(event)
 				end
 			end
 		end
-	elseif event.event == "apply" then
-		local ok, result = pcall(gate.apply, event, context())
+	elseif event.event == "apply" or event.event == "snapshot" or event.event == "merge" then
+		local live_request = event.event ~= "apply"
+		local ok, result
+		if not state.ready or live_request ~= state.options.live_buffers then
+			ok, result =
+				true, {
+					ok = false,
+					error = { code = "unsupported_protocol", message = "check live_buffers configuration and restart the Tandem daemon" },
+				}
+		elseif live_request then
+			ok, result = pcall(require("tandem.live").handle, event, context())
+		else
+			ok, result = pcall(gate.apply, event, context())
+		end
 		if not ok then
 			local path = validate_path(event.path)
 			local buf = path and find_buffer(path)
@@ -601,6 +616,7 @@ connect = function()
 	send({
 		method = "hello",
 		protocol = 2,
+		live_buffers = state.options.live_buffers,
 		owner = state.owner,
 		dirty = dirty,
 		buffers = loaded_paths(),
@@ -643,7 +659,9 @@ function M.setup(options)
 	if not state.stopped then
 		return
 	end
-	state.options = vim.tbl_extend("force", { command = "tandem", reconnect_ms = 1000 }, options or {})
+	state.options =
+		vim.tbl_extend("force", { command = "tandem", reconnect_ms = 1000, live_buffers = false }, options or {})
+	assert(type(state.options.live_buffers) == "boolean", "live_buffers must be a boolean")
 	local argument = vim.fn.argv(0)
 	local argument_root = type(argument) == "string" and argument ~= "" and vim.fs.root(argument, ".git") or nil
 	local root = state.options.root
@@ -669,6 +687,9 @@ function M.setup(options)
 		group = group,
 		callback = function(event)
 			attach(event.buf)
+			-- A reload can leave 'modified' unchanged, so BufModifiedSet alone
+			-- does not guarantee reconciliation after the new text is loaded.
+			schedule_reconcile(event.buf)
 		end,
 	})
 	vim.api.nvim_create_autocmd("BufUnload", {
